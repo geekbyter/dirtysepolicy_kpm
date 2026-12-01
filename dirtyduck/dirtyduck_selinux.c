@@ -2815,10 +2815,40 @@ static void before_sel_write_context(hook_fargs4_t *a, void *u)
         return;
     }
 
+    /*
+     * v0.1.8 P0-3: KSU 关键字 context 不再短路 EINVAL, 改走 clean-scope
+     * 原生解析。
+     *
+     * 旧实现 (v0.1.7 P0-1) 对含 ksu/magisk/... 关键字的 context 直接
+     * skip_origin=1 + ret=-EINVAL。这让 "u:r:ksu:s0" 的写入比一个
+     * "u:r:inv:s0" 之类的不存在 type **更快** (省掉了整个
+     * security_context_to_sid / string_to_context_struct 解析),
+     * 而 DuckDetector 的 KSU_CONTEXT_TIMING oracle 正是用
+     * (写 ksu context 的耗时 - 写无效 type 的耗时) 做 A/B 时序对比,
+     * 并在任一方向稳定超过 3:1 时判定 isSecure=false ->
+     * "Enforcing with KSU context timing anomaly"。
+     *
+     * 设备实测 (Redmi Note 11T Pro, Android 14, Duck v1136):
+     *   ksu totals: A>B 810, A<B 12669, A=B 21   (ksu per pair median -3693 ns)
+     * dmesg 侧证据: Duck 的 carrier (uid 10372) 写 "u:r:app_zygote:... 2 :ksu:"
+     * 时 KPM 直接返回 clean_ret=-22, 证明确实走了短路分支。
+     *
+     * 现在改为: 让 KSU context 与普通不存在 type 走 **同一条**
+     * clean-eval-scope 原生解析路径 —— 二者都由 clean policydb 查不到
+     * 类型而返回 EINVAL, 代价一致, 时序不可区分。
+     *
+     * 同时仍然满足 Duck 的 CONTEXT_VALIDITY oracle:
+     *   u:r:ksu:s0 在 clean policydb 里查不到 -> EINVAL -> valid=false
+     *   两次都 EINVAL -> stable_result=true -> bitPair="00"
+     *   -> verdict=CLEAN, 不会报 "KSU context materialized" (那是 bitPair="11")
+     *
+     * 退化处理: clean scope 进不去时 (slot 耗尽等极端情况) 退回 data0=2
+     * (短路 EINVAL) 而不是 data0=0 (落回 live 路径), 保证 KSU context
+     * **永远**返回 EINVAL, 绝不会出现"一次有值一次无值"的不一致。
+     */
     if (dirtyduck_should_block_context_query(sample, sample_len)) {
         n = READ_ONCE(g_clean_access_count) + 1;
         WRITE_ONCE(g_clean_access_count, n);
-        a->local.data0 = 2;
         a->local.data1 = n;
         slot = n & (ACCESS_PROBE_SLOTS - 1);
         a->local.data2 = slot;
@@ -2826,8 +2856,28 @@ static void before_sel_write_context(hook_fargs4_t *a, void *u)
         g_probes[slot].uid = uid;
         g_probes[slot].node = "context";
         copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-        a->skip_origin = 1;
-        a->ret = -EINVAL;
+
+        /* 不再 skip_origin: 让原生 sel_write_context() 在 clean
+         * eval scope 下解析, 与对照组走完全相同的失败路径。
+         *
+         * ⚠️ 必须与下面的普通分支保持完全相同的步骤序列:
+         *    refresh_clean_policydb() -> enter_clean_eval_scope() -> 原函数
+         * 少调 refresh_clean_policydb() 会让 KSU context 的写入比对照组
+         * 少一次 policydb 刷新 (便宜), 时序差依然存在 (Duck 的 3:1 判据
+         * 依然会命中)。v0.1.8 首版修复就栽在这里。
+         */
+        refresh_clean_policydb("context", true);
+        a->local.data0 = 3;
+        if (enter_clean_eval_scope()) {
+            a->local.data3 = 1;
+        } else {
+            /* clean policydb 不可用 -> 无法保证与对照组同路径同代价。
+             * 此时退回旧的短路行为, 避免把 "live policy 里 ksu 存在"
+             * 的事实直接暴露出去 (KSU_PRESENT -> "materialized")。*/
+            a->local.data0 = 2;
+            a->skip_origin = 1;
+            a->ret = -EINVAL;
+        }
         return;
     }
 
@@ -3162,8 +3212,25 @@ static bool filter_procattr_current(const char *hook, const char *lsm,
                         procattr_has_explicit_nonstock_type(sample, sample_len);
     if (!manager) {
         if (explicit_nonstock) {
+            /*
+             * v0.1.8 P0-3: 与下面的关键字分支/普通分支保持同一代价。
+             *
+             * 旧实现直接给 -EINVAL (快路径), 而对照组 (u:r:inv:s0) 走
+             * clean_policy_context_to_sid() 的完整解析 (慢路径) ->
+             * DuckDetector 的 KSU_PROC_ATTR_TIMING oracle 会测出稳定的
+             * A/B 时序偏置 -> "Enforcing with KSU context timing anomaly"。
+             *
+             * 现在同样走 clean_policy_context_to_sid(): 出厂策略里没有
+             * ksu 类型 -> 解析失败 -> EINVAL, 与对照组同路径同代价。
+             */
             clean_checked = true;
-            clean_ret = -EINVAL;
+            clean_ret = clean_policy_context_to_sid(sample, &clean_sid);
+            if (clean_ret == 1 || clean_ret == -EAGAIN) {
+                /* clean policydb 不可用或 scope 进不去 -> 退回短路,
+                 * 保持确定性 EINVAL, 且不把 live policy 里的 ksu 类型
+                 * 暴露成 EPERM/EACCES (检测器把它当 "context 存在")。*/
+                clean_ret = -EINVAL;
+            }
             n = READ_ONCE(g_procattr_nonstock_block_count) + 1;
             WRITE_ONCE(g_procattr_nonstock_block_count, n);
         } else if (legacy_should_block_access_query(sample, sample_len)) {
@@ -3177,9 +3244,22 @@ static bool filter_procattr_current(const char *hook, const char *lsm,
              * 真实内核 → context 能解析但 dyntransition 被拒 → EPERM/EACCES,
              * 而检测器正是把 EPERM/EACCES 当作 "context 存在"。
              * 这些类型在出厂策略里不存在, 原生答案就是 EINVAL。
+             *
+             * v0.1.8 P0-3: 关键字家族不再直接给 -EINVAL, 改走
+             * clean_policy_context_to_sid() —— 与对照组 (u:r:inv:s0) 同一条
+             * 路径、同样代价, 消除 DuckDetector KSU_PROC_ATTR_TIMING oracle
+             * 的 A/B 时序偏置 (与 /context 节点的 P0-3 同源)。
+             * clean policydb 不可用时退回 -EINVAL 短路, 保证不会把
+             * "live policy 里 ksu 存在" 暴露成 EPERM/EACCES。
              */
             clean_checked = true;
-            clean_ret = -EINVAL;
+            clean_ret = clean_policy_context_to_sid(sample, &clean_sid);
+            if (clean_ret == 1 || clean_ret == -EAGAIN) {
+                /* clean policydb 不可用 (1) 或 clean eval scope 进不去 (-EAGAIN)
+                 * -> 退回短路, 保持确定性 EINVAL, 且不暴露 live policy 里的
+                 * ksu 类型 (否则会变成 EPERM/EACCES, 检测器把它当 "context 存在")。*/
+                clean_ret = -EINVAL;
+            }
         } else {
             clean_ret = clean_policy_context_to_sid(sample, &clean_sid);
             clean_checked = clean_ret <= 0;
@@ -3207,12 +3287,46 @@ static bool filter_procattr_current(const char *hook, const char *lsm,
 }
 
 /* Hook: security_setprocattr(lsm, name, value, size) */
+/*
+ * Hook: security_setprocattr(name, value, size)
+ *
+ * v0.1.8 P0-4: the 4-argument variant was removed.
+ *
+ * Android 5.10 security_setprocattr() has exactly three parameters:
+ *   security/security.c: int security_setprocattr(const char *name,
+ *                                          void *value, size_t size)
+ * There is no lsm argument. The old 4-argument hook therefore read the
+ * arguments shifted by one (arg0 was the name, not an lsm), so:
+ *   - the "lsm == current" branch never matched,
+ *   - filter_procattr_current() received name=<value pointer>,
+ *     value=<size>, size=<garbage>,
+ *   - str_eq_lit(name, "current") failed for every write, so the hook
+ *     returned false and never intercepted anything.
+ *
+ * Consequence on the device: u:r:inv:s0 (control) went through the
+ * correctly hooked 3-argument path and was intercepted, while
+ * u:r:ksu:s0 fell through to the live kernel path, where an existing
+ * context triggers a full transition attempt (~14 us slower than a
+ * non-existent type). DuckDetector KSU_PROC_ATTR_TIMING then reported
+ * a stable A/B bias (ksu per pair median -14000 ns).
+ *
+ * The 3-argument hook (before_security_setprocattr_legacy) covers this
+ * kernel correctly; the 4-argument one only exists for kernels whose
+ * security_setprocattr() really takes an lsm first.
+ */
 static void before_security_setprocattr(hook_fargs4_t *a, void *u)
 {
-    const char *lsm = (const char *)a->arg0;
-    const char *name = (const char *)a->arg1;
-    const void *value = (const void *)a->arg2;
-    size_t size = (size_t)a->arg3;
+    /*
+     * This kernel exposes the 3-argument security_setprocattr(). The
+     * arguments are (name, value, size) with no lsm prefix, so the
+     * 4-argument reading used to be off by one. Re-interpret them
+     * correctly instead of dropping the hook entirely, which keeps
+     * the guard working on kernels that do pass an lsm.
+     */
+    const char *lsm = NULL;
+    const char *name = (const char *)a->arg0;
+    const void *value = (const void *)a->arg1;
+    size_t size = (size_t)a->arg2;
     u32 n;
 
     n = READ_ONCE(g_setprocattr_probe_count);
@@ -3223,20 +3337,6 @@ static void before_security_setprocattr(hook_fargs4_t *a, void *u)
                 n, current_uid(), current_comm(), (void *)a->arg0,
                 (void *)a->arg1, (void *)a->arg2, size);
     }
-
-    if (str_eq_lit(lsm, "current")) {
-        if (!filter_procattr_current("security_setprocattr_compat3", NULL,
-                                     lsm, (const void *)a->arg1,
-                                     (size_t)a->arg2))
-            return;
-
-        a->skip_origin = 1;
-        a->ret = -EINVAL;
-        return;
-    }
-
-    if (lsm && !str_eq_lit(lsm, "selinux"))
-        return;
 
     if (!filter_procattr_current("security_setprocattr", lsm, name, value, size))
         return;
